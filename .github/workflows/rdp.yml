@@ -1,0 +1,73 @@
+name: RDP
+
+on:
+  workflow_dispatch: # Manual start ke liye
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360 # 6 ghante ka free limit
+
+    env:
+      # === YAHAN STATIC NAAM SET KAREIN ===
+      STATIC_HOSTNAME: "my-github-rdp" # Aap is naam ko badal sakte hain
+      # ====================================
+      RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+      RDP_USER: "RDP"
+
+    steps:
+      - name: Configure Core RDP Settings
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+
+      - name: Create RDP User with Static Password
+        run: |
+          if (-not $env:RDP_PASSWORD) {
+              Write-Error "RDP_PASSWORD secret is not set! Please add it to repository secrets."
+              exit 1
+          }
+          $securePass = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          
+          New-LocalUser -Name $env:RDP_USER -Password $securePass -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member $env:RDP_USER
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER
+          
+          Write-Host "RDP user '$env:RDP_USER' configured."
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection with Static Hostname
+        run: |
+          $hostname = $env:STATIC_HOSTNAME
+          if (-not $hostname) {
+              Write-Error "STATIC_HOSTNAME environment variable is not set!"
+              exit 1
+          }
+
+          Write-Host "Setting Tailscale hostname to: $hostname"
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=$hostname
+          
+          # Save hostname for the final step
+          echo "TAILSCALE_HOSTNAME=$hostname" >> $env:GITHUB_ENV
+
+      - name: Maintain Connection & Show Credentials
+        run: |
+          Write-Host "`n================== RDP ACCESS =================="
+          Write-Host "Address (Hostname): $env:TAILSCALE_HOSTNAME"
+          Write-Host "Username: $env:RDP_USER"
+          Write-Host "Password: (The one you set in RDP_PASSWORD secret)"
+          Write-Host "================================================`n"
+          
+          # Keep runner active until 6-hour timeout
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP session active. Hostname: $env:TAILSCALE_HOSTNAME"
+              Start-Sleep -Seconds 300
+          }
